@@ -2,7 +2,7 @@ use strict;
 
 use File::Spec::Functions;
 use FindBin ();
-use Test::More tests => 120;
+use Test::More tests => 124;
 
 use Audio::Scan;
 
@@ -269,6 +269,25 @@ use Audio::Scan;
 
     is( $info->{seek_offset}, 6183, 'Find frame return info offset ok' );
     is( length( $info->{seek_header} ), 6173, 'Find frame return info header rewrite ok' );
+}
+
+# Find frame with an empty atom between moov and mdat
+{
+    my $info = Audio::Scan->find_frame_return_info( _f('empty-free.m4a'), 30 );
+
+    is( $info->{seek_offset}, 5502, 'Find frame with empty atom offset ok' );
+    is( length( $info->{seek_header} ), 5492, 'Find frame with empty atom header rewrite ok' );
+
+    my $stco = index( $info->{seek_header}, 'stco' );
+    is( unpack( 'N', substr( $info->{seek_header}, $stco + 12, 4 ) ), length( $info->{seek_header} ), 'Find frame with empty atom chunk offset ok' );
+}
+
+# Same check on a regular file
+{
+    my $info = Audio::Scan->find_frame_return_info( _f('itunes811.m4a'), 30 );
+
+    my $stco = index( $info->{seek_header}, 'stco' );
+    is( unpack( 'N', substr( $info->{seek_header}, $stco + 12, 4 ) ), length( $info->{seek_header} ), 'Find frame return info chunk offset ok' );
 }
 
 # Find frame in ALAC file with unusual stts values
