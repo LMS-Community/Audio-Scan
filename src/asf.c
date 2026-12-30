@@ -1339,27 +1339,32 @@ _parse_index(asfinfo *asf, uint64_t size)
   }
 }
 
+// Store one length-prefixed, NUL-terminated Content Encryption field.
+// The length comes from the file, so check it against the data actually
+// buffered before reading through buffer_ptr().
+static void
+_store_content_encryption_field(asfinfo *asf, const char *key)
+{
+  uint32_t len = buffer_get_int_le(asf->buf);
+
+  if ( len > buffer_len(asf->buf) ) {
+    croak("Invalid ASF Content Encryption object: %s length %u exceeds %u bytes available", key, len, buffer_len(asf->buf));
+  }
+
+  // len includes the trailing NUL, an empty field has nothing to strip
+  my_hv_store( asf->info, key, newSVpvn( buffer_ptr(asf->buf), len ? len - 1 : 0 ) );
+  buffer_consume(asf->buf, len);
+}
+
 void
 _parse_content_encryption(asfinfo *asf)
 {
-  uint32_t protection_type_len;
-  uint32_t key_len;
-  uint32_t license_url_len;
-
   // Skip secret data
   buffer_consume(asf->buf, buffer_get_int_le(asf->buf));
 
-  protection_type_len = buffer_get_int_le(asf->buf);
-  my_hv_store( asf->info, "drm_protection_type", newSVpvn( buffer_ptr(asf->buf), protection_type_len - 1 ) );
-  buffer_consume(asf->buf, protection_type_len);
-
-  key_len = buffer_get_int_le(asf->buf);
-  my_hv_store( asf->info, "drm_key", newSVpvn( buffer_ptr(asf->buf), key_len - 1 ) );
-  buffer_consume(asf->buf, key_len);
-
-  license_url_len = buffer_get_int_le(asf->buf);
-  my_hv_store( asf->info, "drm_license_url", newSVpvn( buffer_ptr(asf->buf), license_url_len - 1 ) );
-  buffer_consume(asf->buf, license_url_len);
+  _store_content_encryption_field(asf, "drm_protection_type");
+  _store_content_encryption_field(asf, "drm_key");
+  _store_content_encryption_field(asf, "drm_license_url");
 }
 
 void
@@ -1367,9 +1372,17 @@ _parse_extended_content_encryption(asfinfo *asf)
 {
   uint32_t len = buffer_get_int_le(asf->buf);
   SV *value;
-  unsigned char *tmp_ptr = buffer_ptr(asf->buf);
+  unsigned char *tmp_ptr;
 
-  if ( tmp_ptr[0] == 0xFF && tmp_ptr[1] == 0xFE ) {
+  if ( len > buffer_len(asf->buf) ) {
+    croak("Invalid ASF Extended Content Encryption object: data length %u exceeds %u bytes available", len, buffer_len(asf->buf));
+  }
+
+  tmp_ptr = buffer_ptr(asf->buf);
+
+  // Need the 2-byte BOM plus at least one byte of text, otherwise
+  // len - 2 wraps or leaves the scratch buffer empty and unterminated
+  if ( len > 2 && tmp_ptr[0] == 0xFF && tmp_ptr[1] == 0xFE ) {
     buffer_consume(asf->buf, 2);
     buffer_init_or_clear(asf->scratch, len - 2);
     buffer_get_utf16_as_utf8(asf->buf, asf->scratch, len - 2, UTF16_BYTEORDER_LE);
