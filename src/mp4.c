@@ -706,6 +706,18 @@ _mp4_read_box(mp4info *mp4)
   DEBUG_TRACE("%s size %llu\n", type, size);
 
   if (size == mp4->hsize) {
+    if (mp4->seekhdr) {
+      // Keep it in the seek header: it is still counted in audio_offset,
+      // and therefore in the chunk offsets of the new stco
+      char tmp_size[4];
+      put_u32(tmp_size, size);
+      sv_catpvn( mp4->seekhdr, tmp_size, 4 );
+      sv_catpvn( mp4->seekhdr, type, 4 );
+      if (size > 8) {
+        sv_catpvn( mp4->seekhdr, "\0\0\0\0\0\0\0\0", size - 8 );
+      }
+    }
+
     PerlIO_printf(PerlIO_stderr(), "Ignoring empty box of type %s in: %s\n", type, mp4->file);
     return size;
   }
