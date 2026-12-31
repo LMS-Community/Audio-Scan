@@ -200,7 +200,7 @@ _generate_hash(const char *file)
   mtime = fileInfo.ftLastWriteTime.dwLowDateTime;
   size = (uint64_t)fileInfo.nFileSizeLow;
 #else
-  struct stat buf;
+  Stat_t buf;
 
   if (stat(file, &buf) != -1) {
     mtime = (int)buf.st_mtime;
