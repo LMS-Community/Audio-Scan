@@ -859,6 +859,7 @@ _id3_parse_v2_frame_data(id3info *id3, char const *id, uint32_t size, id3_framet
   else if ( !strcmp(id, "TCON") ) {
     AV *genres = newAV();
     char *sptr, *end, *tmp;
+    unsigned long number;
 
     while (read < size) {
       SV *value  = NULL;
@@ -872,7 +873,7 @@ _id3_parse_v2_frame_data(id3info *id3, char const *id, uint32_t size, id3_framet
         // Test if the string contains only a number,
         // strtol will set tmp to end in this case
         end = sptr + sv_len(value);
-        strtol(sptr, &tmp, 0);
+        number = strtol(sptr, &tmp, 0);
 
         if ( tmp == end ) {
           // Convert raw number to genre string
