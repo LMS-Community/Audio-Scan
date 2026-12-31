@@ -76,7 +76,7 @@ typedef struct _GUID {
 int _check_buf(PerlIO *infile, Buffer *buf, int size, int min_size);
 void _split_vorbis_comment(char* comment, HV* tags);
 int32_t skip_id3v2(PerlIO *infile);
-uint32_t _bitrate(uint32_t audio_size, uint32_t song_length_ms);
+uint32_t _bitrate(uint64_t audio_size, uint32_t song_length_ms);
 off_t _file_size(PerlIO *infile);
 int _env_true(const char *name);
 int _decode_base64(char *s);

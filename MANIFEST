@@ -112,6 +112,7 @@ t/flac/short-duration.flac
 t/flac/test.flac
 t/flac/tiny.flac
 t/generate_txxx_fixtures.py
+t/large_files.t
 t/mac.t
 t/mac/apev1.ape
 t/mac/apev2.ape

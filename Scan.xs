@@ -126,13 +126,14 @@ _get_taghandler(char *suffix)
 }
 
 static void
-_generate_md5(PerlIO *infile, const char *file, int size, int start_offset, HV *info)
+_generate_md5(PerlIO *infile, const char *file, int size, off_t start_offset, HV *info)
 {
   md5_state_t md5;
   md5_byte_t digest[16];
   char hexdigest[33];
   Buffer buf;
-  int audio_offset, audio_size, di;
+  off_t audio_offset, audio_size;
+  int di;
   
   buffer_init(&buf, MD5_BUFFER_SIZE);
   md5_init(&md5);
@@ -152,7 +153,7 @@ _generate_md5(PerlIO *infile, const char *file, int size, int start_offset, HV *
     size = audio_size;
   }
   
-  DEBUG_TRACE("Using %d bytes for audio MD5, starting at %d\n", size, start_offset);
+  DEBUG_TRACE("Using %d bytes for audio MD5, starting at %lld\n", size, (long long)start_offset);
   
   if (PerlIO_seek(infile, start_offset, SEEK_SET) < 0) {
     warn("Audio::Scan unable to determine MD5 for %s\n", file);

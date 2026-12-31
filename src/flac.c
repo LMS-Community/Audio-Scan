@@ -228,13 +228,13 @@ _flac_parse(PerlIO *infile, char *file, HV *info, HV *tags, uint8_t seeking)
 
       Newz(0, flac->scratch, sizeof(Buffer), Buffer);
 
-      if ( _flac_first_last_sample(flac, flac->audio_offset, &frame_offset, &first_sample, &tmp, 0) ) {
+      if ( _flac_first_last_sample(flac, flac->audio_offset, &frame_offset, &first_sample, &tmp, 0, flac->file_size, 0, UINT64_MAX) ) {
         DEBUG_TRACE("  First sample: %llu (offset %llu)\n", first_sample, frame_offset);
 
         // XXX This last sample isn't really correct, seeking back max_framesize will most likely be several frames
         // from the end, resulting in a slightly shortened duration. Reading backwards through the file
         // would provide a more accurate result
-        if ( _flac_first_last_sample(flac, flac->file_size - flac->max_framesize, &frame_offset, &tmp, &last_sample, 0) ) {
+        if ( _flac_first_last_sample(flac, flac->file_size - flac->max_framesize, &frame_offset, &tmp, &last_sample, 0, flac->file_size, 0, UINT64_MAX) ) {
           if (flac->samplerate) {
             song_length_ms = (uint32_t)(( ((last_sample - first_sample) * 1.0) / flac->samplerate) * 1000);
             my_hv_store( info, "song_length_ms", newSVuv(song_length_ms) );
@@ -274,11 +274,13 @@ static off_t
 flac_find_frame(PerlIO *infile, char *file, int offset)
 {
   off_t frame_offset = -1;
+  off_t next_frame_offset = -1;
   uint64_t target_sample;
-  uint32_t approx_bytes_per_frame;
+  int64_t approx_bytes_per_frame;
+  uint32_t window;
   uint64_t lower_bound, upper_bound, lower_bound_sample, upper_bound_sample;
   int64_t pos = -1;
-  int8_t max_tries = 100;
+  int tries;
 
   // We need to read all metadata first to get some data we need to calculate
   HV *info = newHV();
@@ -294,7 +296,8 @@ flac_find_frame(PerlIO *infile, char *file, int offset)
   }
 
   // Determine target sample we're looking for
-  target_sample = ((offset - 1) / 10) * (flac->samplerate / 100);
+  // This has to be done in 64 bits: 2^32 samples is only 12.4 hours at 96kHz
+  target_sample = offset > 0 ? (uint64_t)offset * flac->samplerate / 1000 : 0;
   DEBUG_TRACE("Looking for target sample %llu\n", target_sample);
 
   if (flac->min_blocksize == flac->max_blocksize && flac->min_blocksize > 0)
@@ -304,7 +307,7 @@ flac_find_frame(PerlIO *infile, char *file, int offset)
   else
     approx_bytes_per_frame = 4096 * flac->channels * flac->bits_per_sample/8 + 64;
 
-  DEBUG_TRACE("approx_bytes_per_frame: %d\n", approx_bytes_per_frame);
+  DEBUG_TRACE("approx_bytes_per_frame: %lld\n", (long long)approx_bytes_per_frame);
 
   lower_bound        = flac->audio_offset;
   lower_bound_sample = 0;
@@ -369,91 +372,108 @@ flac_find_frame(PerlIO *infile, char *file, int offset)
     }
   }
 
-  if (upper_bound_sample == lower_bound_sample)
-    upper_bound_sample++;
+  if (flac->max_framesize == FLAC_MAX_FRAMESIZE) {
+    // This is the default if STREAMINFO doesn't have the maximum. An
+    // uncompressed frame can be larger, and we must not miss any.
+    uint32_t uncompressed = flac->max_blocksize * flac->channels * ((flac->bits_per_sample + 7) / 8) + 64;
 
-  while (max_tries--) {
-    int ret = -1;
+    if (uncompressed > flac->max_framesize)
+      flac->max_framesize = uncompressed;
+  }
+
+  // Any stretch of audio this long contains the start of at least one frame
+  window = flac->max_framesize + FLAC_FRAME_MAX_HEADER;
+
+  // Invariant: if the target frame exists, it starts in lower_bound .. upper_bound - 1.
+  // Every pass moves one of the bounds, and every other pass after the first
+  // few is a plain bisection, so this always ends well before we run out of tries.
+  for (tries = 0; tries < 200; tries++) {
+    int ret;
+    off_t this_frame_offset;
     uint64_t this_frame_sample;
     uint64_t last_sample;
 
     // check if bounds are still ok
-    if (lower_bound_sample >= upper_bound_sample || lower_bound > upper_bound) {
+    if (target_sample < lower_bound_sample || target_sample >= upper_bound_sample || lower_bound >= upper_bound) {
+      // The target isn't there, the stream is damaged or incomplete.
+      // Continue with the first frame after the gap, if there is one.
       DEBUG_TRACE("Error: out of bounds\n");
-      frame_offset = -1;
-      goto out;
+      frame_offset = next_frame_offset;
+      break;
     }
 
-    // estimate position
-    pos = (int64_t)lower_bound + (int64_t)(
-      (double)((target_sample - lower_bound_sample) * (upper_bound - lower_bound))
-      /
-      (double)(upper_bound_sample - lower_bound_sample)
-    ) - approx_bytes_per_frame;
+    if (upper_bound - lower_bound <= window) {
+      // Close enough to look at everything that's left
+      pos = lower_bound;
+    }
+    else if (tries > 8 && tries & 1) {
+      pos = lower_bound + (upper_bound - lower_bound) / 2;
+    }
+    else {
+      // Estimate position. Don't multiply integers here, samples * bytes
+      // overflows 64 bits within the first few hours of a multi-GB file.
+      pos = (int64_t)lower_bound + (int64_t)(
+        (double)(target_sample - lower_bound_sample)
+        / (double)(upper_bound_sample - lower_bound_sample)
+        * (double)(upper_bound - lower_bound)
+      ) - approx_bytes_per_frame;
+    }
 
-    DEBUG_TRACE("Initial pos: %lld\n", pos);
+    if (pos >= (int64_t)upper_bound)
+      pos = upper_bound - 1;
 
     if (pos < (int64_t)lower_bound)
       pos = lower_bound;
 
-    if (pos >= (int64_t)upper_bound)
-      pos = upper_bound - FLAC_FRAME_MAX_HEADER;
-
     DEBUG_TRACE("Searching at pos %lld (lb/lbs %llu/%llu, ub/ubs %llu/%llu)\n",
       pos, lower_bound, lower_bound_sample, upper_bound, upper_bound_sample);
 
-    ret = _flac_first_last_sample(flac, pos, &frame_offset, &this_frame_sample, &last_sample, target_sample);
+    ret = _flac_first_last_sample(flac, pos, &this_frame_offset, &this_frame_sample, &last_sample, target_sample,
+      upper_bound, lower_bound_sample, upper_bound_sample);
 
     if (ret < 0) {
       // Error
-      goto out;
+      break;
     }
     else if (ret == 0) {
-      // No valid frame found in range pos - flac->max_framesize, adjust bounds and retry
+      // No frame starts here, so the one we want is further ahead
       upper_bound = pos;
-      upper_bound_sample -= flac->min_blocksize;
 
       DEBUG_TRACE("  No valid frame found, retrying (ub/ubs %llu/%llu)\n", upper_bound, upper_bound_sample);
 
       continue;
     }
 
-    // make sure we are not seeking in corrupted stream
-    if (this_frame_sample < lower_bound_sample) {
-      DEBUG_TRACE("  Frame at %d, this_frame_sample %llu, < lower_bound_sample %llu, aborting\n",
-        (int)frame_offset, this_frame_sample, lower_bound_sample);
-
-      goto out;
-    }
-
-    DEBUG_TRACE("    Frame at %d, this_frame_sample %llu, last_sample %llu (target %llu)\n",
-      (int)frame_offset, this_frame_sample, last_sample, target_sample);
+    DEBUG_TRACE("    Frame at %lld, this_frame_sample %llu, last_sample %llu (target %llu)\n",
+      (long long)this_frame_offset, this_frame_sample, last_sample, target_sample);
 
     if (target_sample >= this_frame_sample && target_sample < last_sample) {
       DEBUG_TRACE("    Found target frame\n");
+      frame_offset = this_frame_offset;
       break;
     }
 
     // narrow the search
     if (target_sample < this_frame_sample) {
+      // This was the first frame after pos, so the target is before pos
       upper_bound_sample = this_frame_sample;
-      upper_bound = frame_offset;
-      approx_bytes_per_frame = 2 * (upper_bound - pos) / 3 + 16;
+      upper_bound = pos;
+      next_frame_offset = this_frame_offset;
 
-      DEBUG_TRACE("    Moving upper_bound to %llu, upper_bound_sample to %llu, approx_bytes_per_frame %d\n",
-        upper_bound, upper_bound_sample, approx_bytes_per_frame);
+      if (approx_bytes_per_frame < flac->file_size)
+        approx_bytes_per_frame *= 2;
+
+      DEBUG_TRACE("    Moving upper_bound to %llu, upper_bound_sample to %llu\n", upper_bound, upper_bound_sample);
     }
     else {
       lower_bound_sample = last_sample;
-      lower_bound = frame_offset + 1;
-      approx_bytes_per_frame = 2 * (lower_bound - pos) / 3 + 16;
+      lower_bound = this_frame_offset + 1;
 
-      DEBUG_TRACE("    Moving lower_bound to %llu, lower_bound_sample to %llu, approx_bytes_per_frame %d\n",
-        lower_bound, lower_bound_sample, approx_bytes_per_frame);
+      DEBUG_TRACE("    Moving lower_bound to %llu, lower_bound_sample to %llu\n", lower_bound, lower_bound_sample);
     }
   }
 
-  DEBUG_TRACE("max_tries: %d\n", max_tries);
+  DEBUG_TRACE("tries: %d\n", tries);
 
 out:
   // Don't leak
@@ -478,18 +498,21 @@ out:
 //  0: Did not find a valid frame
 // -1: Error
 int
-_flac_first_last_sample(flacinfo *flac, off_t seek_offset, off_t *frame_offset, uint64_t *first_sample, uint64_t *last_sample, uint64_t target_sample)
+_flac_first_last_sample(flacinfo *flac, off_t seek_offset, off_t *frame_offset, uint64_t *first_sample, uint64_t *last_sample, uint64_t target_sample,
+  off_t max_offset, uint64_t min_sample, uint64_t max_sample)
 {
+  uint64_t this_first, this_last;
   unsigned char *bptr;
-  unsigned int buf_size;
+  uint32_t buf_size;
+  uint32_t window = flac->max_framesize + FLAC_FRAME_MAX_HEADER;
   int ret = 0;
   uint32_t i;
 
-  buffer_init_or_clear(flac->scratch, flac->max_framesize);
+  buffer_init_or_clear(flac->scratch, window);
 
-  if (seek_offset > flac->file_size - FLAC_FRAME_MAX_HEADER) {
-    DEBUG_TRACE("  Error: seek_offset > file_size - header size\n");
-    ret = -1;
+  if (seek_offset > flac->file_size - FLAC_HEADER_LEN) {
+    // Too close to the end for another frame
+    DEBUG_TRACE("  seek_offset > file_size - header size\n");
     goto out;
   }
 
@@ -499,7 +522,7 @@ _flac_first_last_sample(flacinfo *flac, off_t seek_offset, off_t *frame_offset, 
     goto out;
   }
 
-  if ( !_check_buf(flac->infile, flac->scratch, FLAC_FRAME_MAX_HEADER, flac->max_framesize) ) {
+  if ( !_check_buf(flac->infile, flac->scratch, 1, window) ) {
     DEBUG_TRACE("  Error: read failed\n");
     ret = -1;
     goto out;
@@ -508,7 +531,7 @@ _flac_first_last_sample(flacinfo *flac, off_t seek_offset, off_t *frame_offset, 
   bptr = buffer_ptr(flac->scratch);
   buf_size = buffer_len(flac->scratch);
 
-  for (i = 0; i != buf_size - FLAC_HEADER_LEN; i++) {
+  for (i = 0; i + FLAC_HEADER_LEN <= buf_size && seek_offset + i < max_offset; i++) {
     // Verify sync and various reserved bits
     if ( bptr[i] != 0xFF
       || (bptr[i+1] >> 2) != 0x3E
@@ -522,13 +545,22 @@ _flac_first_last_sample(flacinfo *flac, off_t seek_offset, off_t *frame_offset, 
 
     // Verify we have a valid FLAC frame header
     // and get the first/last sample numbers in the frame if it's valid
-    if ( !_flac_read_frame_header(flac, &bptr[i], first_sample, last_sample) ) {
+    if ( !_flac_read_frame_header(flac, &bptr[i], &this_first, &this_last) ) {
       DEBUG_TRACE("  Unable to read frame header\n");
       continue;
     }
 
-    DEBUG_TRACE("  first_sample %llu\n", *first_sample);
+    DEBUG_TRACE("  first_sample %llu\n", this_first);
 
+    // Audio data can look like a frame header, including the CRC-8. The bounds
+    // tell us which samples can be found here, anything else is a false match.
+    if (this_first < min_sample || this_first >= max_sample) {
+      DEBUG_TRACE("  outside of %llu - %llu, ignoring\n", min_sample, max_sample);
+      continue;
+    }
+
+    *first_sample = this_first;
+    *last_sample  = this_last;
     *frame_offset = seek_offset + i;
     ret = 1;
 
@@ -565,9 +597,15 @@ _flac_read_frame_header(flacinfo *flac, unsigned char *buf, uint64_t *first_samp
   uint32_t blocksize = 0;
   uint32_t blocksize_hint = 0;
   uint32_t samplerate_hint = 0;
-  uint32_t frame_number = 0;
+  uint64_t frame_number = 0;
   uint8_t  raw_header_len = 4;
   uint8_t  crc8;
+  static const uint8_t  bits_per_sample[8] = { 0, 8, 12, 0, 16, 20, 24, 32 };
+  static const uint32_t samplerates[12] = {
+    0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000
+  };
+
+  int variable = buf[1] & 0x01 || flac->min_blocksize != flac->max_blocksize;
 
   // Block size
   switch(x = buf[2] >> 4) {
@@ -600,7 +638,7 @@ _flac_read_frame_header(flacinfo *flac, unsigned char *buf, uint64_t *first_samp
       break;
   }
 
-  if ( buf[1] & 0x01 || flac->min_blocksize != flac->max_blocksize ) {
+  if (variable) {
     // Variable blocksize
     // XXX need test
     if ( !_flac_read_utf8_uint64(buf, &xx, &raw_header_len) )
@@ -647,6 +685,20 @@ _flac_read_frame_header(flacinfo *flac, unsigned char *buf, uint64_t *first_samp
     }
   }
 
+  // Channels, bits per sample and sample rate have to agree with STREAMINFO,
+  // there are too many false matches if we only rely on the CRC-8
+  x = buf[3] >> 4;
+  if ( x > 10 || (x < 8 ? x + 1 : 2) != flac->channels )
+    return 0;
+
+  x = (buf[3] >> 1) & 0x07;
+  if ( x == 3 || (x && bits_per_sample[x] != flac->bits_per_sample) )
+    return 0;
+
+  x = buf[2] & 0x0f;
+  if ( x && x < 12 && samplerates[x] != flac->samplerate )
+    return 0;
+
   // Verify CRC-8
   crc8 = buf[raw_header_len];
   if ( _flac_crc8(buf, raw_header_len) != crc8 ) {
@@ -664,6 +716,13 @@ _flac_read_frame_header(flacinfo *flac, unsigned char *buf, uint64_t *first_samp
   }
 
   *last_sample = *first_sample + blocksize;
+
+  // With a fixed blocksize only the last frame may be shorter
+  if ( !variable && blocksize != flac->min_blocksize
+    && (blocksize > flac->min_blocksize || (flac->total_samples && *last_sample < flac->total_samples)) ) {
+    DEBUG_TRACE("  unexpected blocksize\n");
+    return 0;
+  }
 
   return 1;
 }
