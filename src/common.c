@@ -30,7 +30,7 @@ _check_buf(PerlIO *infile, Buffer *buf, int min_wanted, int max_wanted)
     unsigned char *tmp;
 
 #ifdef _WIN32
-    uint32_t pos_check = PerlIO_tell(infile);
+    Off_t pos_check = PerlIO_tell(infile);
 #endif
 
     if (min_wanted > max_wanted) {

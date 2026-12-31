@@ -6,6 +6,8 @@ my (@CCFLAGS, @INC, @LIBS);
 
 push @INC, '-Iinclude', '-Isrc';
 if( $^O eq 'MSWin32' ) {
+    # off_t is only 32 bits by default, which breaks files larger than 2GB
+    push @CCFLAGS, '-D_FILE_OFFSET_BITS=64';
     push @LIBS, '-Lwin32/ -lzlib';
 }
 else {
