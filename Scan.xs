@@ -216,6 +216,7 @@ _generate_hash(const char *file)
 }
 
 MODULE = Audio::Scan		PACKAGE = Audio::Scan
+PROTOTYPES: DISABLE
 
 HV *
 _scan( char *dummy, char *suffix, PerlIO *infile, SV *path, int filter, int md5_size, int md5_offset )
