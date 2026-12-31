@@ -11,8 +11,10 @@ use Audio::Scan ();
 # sparse: up to 48GB in size, but they only use about 2MB of disk space.
 
 BEGIN {
+    require Config;
     plan skip_all => 'needs 64-bit integers' if ~0 == 0xFFFFFFFF;
     plan skip_all => 'needs sparse files' if $^O =~ /MSWin32|cygwin/;
+	plan skip_all => 'needs large file support' if $Config::Config{lseeksize} < 8;
 }
 
 use constant BLOCKSIZE => 16384;
